@@ -1,0 +1,173 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Checks
+    runs-on: &linux ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
+    permissions:
+      contents: read
+    outputs:
+      has_binaries: ${{ steps.metadata.outputs.has_binaries }}
+      has_library: ${{ steps.metadata.outputs.has_library }}
+      autofix: ${{ steps.patch.outputs.autofix }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+          components: clippy,rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: check
+          cache-workspace-crates: true
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+
+      - name: Collect workspace metadata
+        id: metadata
+        run: |
+          metadata=$(cargo metadata --no-deps --format-version 1)
+          jq -r '
+            "has_features=\(any(.packages[]; .features | length > 0))",
+            "has_binaries=\(any(.packages[].targets[].kind[]; . == "bin"))",
+            "has_library=\(any(.packages[].targets[].kind[]; . == "lib"))"
+          ' <<< "$metadata" >> "$GITHUB_OUTPUT"
+
+      - name: Apply lint fixes
+        id: lint
+        continue-on-error: true
+        run: |
+          cargo lint-fix
+          cargo fmt-all
+
+      - name: Save lint fixes
+        uses: Sn0wo2/actions/lint-fixes@v1
+        id: patch
+        if: ${{ !cancelled() }}
+        with:
+          name: &tool rust
+          paths: "*.rs Cargo.lock"
+          outcome: ${{ steps.lint.outcome }}
+
+      - run: |
+          cargo lint
+          cargo test-ws
+          if [[ '${{ steps.metadata.outputs.has_features }}' == true ]]; then
+            cargo check-ws
+            cargo check-no-default
+            cargo test-all-features
+            cargo test-no-default
+          fi
+          cargo doc-all
+
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  build:
+    name: Build ${{ matrix.platform }}
+    needs: check
+    if: needs.check.outputs.has_binaries == 'true'
+    runs-on: *linux
+    permissions:
+      contents: read
+    env:
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: 0
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-windows
+            artifacts: |
+              dist/*.tar.zst
+              dist/*.zip
+              dist/*checksums.txt
+          - platform: macos
+            artifacts: dist/*_darwin_*.tar.zst
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: ./.github/actions/build
+        with:
+          platform: ${{ matrix.platform }}
+          args: --snapshot --skip=chocolatey,scoop,winget
+          artifacts: ${{ matrix.artifacts }}
+
+  geiger:
+    name: Unsafe code report
+    runs-on: *linux
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: nightly
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-geiger
+
+      - name: Scan unsafe code
+        run: cargo +nightly geiger --all-features --output-format GitHubMarkdown >> "$GITHUB_STEP_SUMMARY"
+
+  semver:
+    name: Semantic versioning
+    needs: check
+    if: needs.check.outputs.has_library == 'true'
+    runs-on: *linux
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: obi1kenobi/cargo-semver-checks-action@v2
+
+  autofix:
+    name: Autofix
+    needs: check
+    if: >-
+      !cancelled() && needs.check.outputs.autofix != '' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: *linux
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Update autofix pull request
+        uses: Sn0wo2/actions/autofix@v1
+        with:
+          name: *tool
+          body: Automated rustfmt and Clippy fixes from CI
+          changed: ${{ needs.check.outputs.autofix }}
+          token: ${{ secrets.AUTOFIX_TOKEN || github.token }}

@@ -1,0 +1,219 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*.*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to release (e.g. 0.1.1)
+        required: true
+        type: string
+      snapshot:
+        description: Build a snapshot without tagging or publishing
+        type: boolean
+      chocolatey_only:
+        description: Push the existing release's Chocolatey package
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: release-${{ inputs.snapshot && format('snapshot-{0}', github.ref) || 'publish' }}
+  cancel-in-progress: ${{ inputs.snapshot == true }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Prepare
+    if: ${{ !inputs.chocolatey_only }}
+    runs-on: &linux ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
+    permissions:
+      contents: write
+      actions: read
+    outputs:
+      skip: ${{ steps.release.outputs.skip }}
+      version: ${{ steps.release.outputs.version }}
+      sha: ${{ steps.tag.outputs.sha || steps.release.outputs.sha }}
+      has_binaries: ${{ steps.metadata.outputs.has_binaries }}
+      has_publishable_crates: ${{ steps.metadata.outputs.has_publishable_crates }}
+    steps:
+      - uses: Sn0wo2/actions/release-prepare@v1
+        id: release
+        with:
+          version: ${{ inputs.version || github.ref_name }}
+          snapshot: ${{ inputs.snapshot }}
+
+      - uses: dtolnay/rust-toolchain@v1
+        if: steps.release.outputs.skip != 'true'
+        with:
+          toolchain: stable
+          components: clippy,rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        if: steps.release.outputs.skip != 'true'
+        with:
+          shared-key: check
+          cache-workspace-crates: true
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+
+      - uses: taiki-e/install-action@v2
+        if: &bump ${{ !inputs.snapshot && steps.release.outputs.skip != 'true' }}
+        with:
+          tool: cargo-edit
+
+      - name: Sync release version
+        if: *bump
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          cargo set-version --workspace "$VERSION"
+
+      - name: Collect release metadata
+        id: metadata
+        if: steps.release.outputs.skip != 'true'
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          VERIFY_VERSION: ${{ !inputs.snapshot }}
+        run: |
+          metadata=$(cargo metadata --no-deps --format-version 1)
+          jq -r --arg version "$VERSION" --argjson verify "$VERIFY_VERSION" '
+            [.packages[] | {version, features, bin: any(.targets[].kind[]; . == "bin"), crate: (.publish == null or any(.publish[]; . == "crates-io"))}]
+            | if $verify and any(.[]; (.bin or .crate) and .version != $version)
+              then error("Expected released packages to have version \($version)")
+              else "has_features=\(any(.[]; .features | length > 0))", "has_binaries=\(any(.[]; .bin))", "has_publishable_crates=\(any(.[]; .crate))"
+              end
+          ' <<< "$metadata" >> "$GITHUB_OUTPUT"
+
+      - uses: Sn0wo2/actions/reuse-ci@v1
+        id: ci
+        if: steps.release.outputs.skip != 'true'
+        with:
+          workflow: ci.yml
+
+      - name: Check the release candidate
+        if: &check steps.release.outputs.skip != 'true' && steps.ci.outputs.reused != 'true'
+        run: |
+          cargo fmt-check
+          cargo lint
+          cargo test-ws
+          if [[ '${{ steps.metadata.outputs.has_features }}' == true ]]; then
+            cargo check-ws
+            cargo check-no-default
+            cargo test-all-features
+            cargo test-no-default
+          fi
+          cargo doc-all
+
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        if: *check
+
+      - uses: Sn0wo2/actions/release-tag@v1
+        id: tag
+        if: *bump
+        with:
+          version: ${{ steps.release.outputs.version }}
+          paths: "*Cargo.toml Cargo.lock"
+
+  crates:
+    name: crates.io
+    needs: prepare
+    if: ${{ !inputs.snapshot && needs.prepare.outputs.has_publishable_crates == 'true' }}
+    runs-on: *linux
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - &checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: check
+          cache-workspace-crates: true
+          save-if: false
+
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+        continue-on-error: true
+
+      - uses: katyo/publish-crates@v2
+        with:
+          registry-token: ${{ steps.auth.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
+          args: --allow-dirty
+
+  snapshot:
+    name: Snapshot
+    needs: prepare
+    if: inputs.snapshot
+    runs-on: *linux
+    permissions:
+      contents: read
+    steps:
+      - *checkout
+
+      - &build
+        uses: ./.github/actions/build
+        if: needs.prepare.outputs.has_binaries == 'true'
+        with:
+          platform: all
+
+      - uses: Sn0wo2/actions/release@v1
+        env:
+          BUILD_PLATFORM: ${{ needs.prepare.outputs.has_binaries == 'true' && 'all' || 'none' }}
+        with:
+          version: ${{ needs.prepare.outputs.version }}
+          qemu-platforms: arm64
+          binaries: ${{ needs.prepare.outputs.has_binaries }}
+          skip: ${{ needs.prepare.outputs.has_binaries != 'true' && 'chocolatey,scoop,winget' || '' }}
+
+  release:
+    name: Release
+    needs: [prepare, crates]
+    if: >-
+      !cancelled() && !inputs.snapshot && needs.prepare.result == 'success' &&
+      needs.prepare.outputs.skip != 'true' &&
+      !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
+    runs-on: *linux
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - *checkout
+
+      - *build
+
+      - uses: Sn0wo2/actions/release@v1
+        env:
+          BUILD_PLATFORM: ${{ needs.prepare.outputs.has_binaries == 'true' && 'all' || 'none' }}
+        with:
+          version: ${{ needs.prepare.outputs.version }}
+          publish: true
+          qemu-platforms: arm64
+          binaries: ${{ needs.prepare.outputs.has_binaries }}
+          skip: ${{ needs.prepare.outputs.has_binaries == 'true' && 'validate' || 'validate,chocolatey,scoop,winget' }}
+          scoop-token: ${{ secrets.SCOOP_TOKEN }}
+          winget-token: ${{ secrets.WINGET_TOKEN }}
+          chocolatey-api-key: ${{ secrets.CHOCOLATEY_API_KEY }}
+
+  chocolatey:
+    name: Chocolatey
+    if: ${{ inputs.chocolatey_only && !inputs.snapshot }}
+    runs-on: *linux
+    permissions:
+      contents: read
+    steps:
+      - uses: Sn0wo2/actions/chocolatey-push@v1
+        with:
+          version: ${{ inputs.version }}
+          api-key: ${{ secrets.CHOCOLATEY_API_KEY }}

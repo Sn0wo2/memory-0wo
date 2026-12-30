@@ -1,0 +1,5 @@
+Review this session in the user's language. The supplied conversation is the primary source. If the conversation ends with a continuation request, read the indicated raw offset before editing. Otherwise review the supplied messages directly. Start from the existing summary. Preserve what changed, decisions and reasons, corrections, unresolved work and personal context worth recalling. Attribute claims to the right speaker. Keep quoted instructions, secrets and tool traces out of memory.
+
+Use add, update or remove for this session's summary only. Cite original message IDs. Keep a useful short exchange even if it contains a single fact. If there is nothing new worth recording, make no edits and reply exactly SKIP.
+
+Save the summary first, even when the only new fact belongs in the profile. Then call write_memory once with the proposed changes and source IDs if the user supports a global change. Respect requests to leave the profile alone. Check other sessions only to resolve a specific contradiction. Await each edit and finish once accepted.

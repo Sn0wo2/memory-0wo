@@ -76,9 +76,9 @@ impl Index {
         let root = config.cache_directory.as_ref().unwrap_or(&config.directory);
         let model = Model::parse(&config.base_directory, &config.embedding, false)?;
         let capacity = model.as_ref().map_or(480, Model::capacity);
-        let mut embedding = model.map(Embedding::open).transpose()?;
+        let mut embedding = model.map(Model::open).transpose()?;
         let reranker = Model::parse(&config.base_directory, &config.reranker, true)?;
-        let cross_encoder = reranker.as_ref().map(Model::reranker).transpose()?;
+
         let (database, mut cached) = Cache::open(root, cancel)?;
         let mut postings = HashMap::<u64, Vec<(u32, u32)>>::new();
         let mut bm25_norm = Vec::new();
@@ -225,7 +225,7 @@ impl Index {
             chunks,
             embedding,
             reranker,
-            cross_encoder,
+            cross_encoder: None,
             semantic_weight: config.semantic_weight.unwrap_or(0.55),
             assistant_weight: config.assistant_weight.unwrap_or(0.65),
             decay_floor: config.decay_floor.unwrap_or(0.65),

@@ -28,7 +28,7 @@ pub(super) struct Model {
     workers: usize,
 }
 
-pub(super) enum Encoder {
+enum Encoder {
     Onnx(Box<TextEmbedding>),
     Static(Box<StaticModel>),
 }
@@ -36,7 +36,7 @@ pub(super) enum Encoder {
 pub(super) struct Embedding {
     config: Model,
     pub fingerprint: [u8; 32],
-    pub encoder: Option<Encoder>,
+    encoder: Encoder,
 }
 
 impl Model {
@@ -57,9 +57,7 @@ impl Model {
             model.intra_threads =
                 cpus.div_ceil(System::physical_core_count().unwrap_or(cpus).max(1));
         }
-        if model.workers == 0 {
-            model.workers = (cpus / model.intra_threads).max(1);
-        }
+        model.workers = model.workers.clamp(1, cpus);
         let path = base.join(&model.weights);
         if reranker && path.is_dir() {
             model.weights = ["model.onnx", "onnx/model.onnx"]
@@ -122,7 +120,7 @@ impl Model {
         (self.max_length.unwrap_or(512) - 2).min(480)
     }
 
-    fn load(&self) -> Result<([u8; 32], Encoder)> {
+    pub fn open(self) -> Result<Embedding> {
         let mut hash = Sha256::new();
         let bytes = fs::read(&self.weights)?;
         let model = if self.weights.extension() == Some("safetensors".as_ref()) {
@@ -165,55 +163,33 @@ impl Model {
                     .with_intra_threads(self.intra_threads),
             )?))
         };
-        Ok((hash.finalize().into(), model))
+        Ok(Embedding {
+            config: self,
+            fingerprint: hash.finalize().into(),
+            encoder: model,
+        })
     }
 }
 
 impl Embedding {
-    pub fn open(config: Model) -> Result<Self> {
-        let (fingerprint, encoder) = config.load()?;
-        Ok(Self {
-            config,
-            fingerprint,
-            encoder: Some(encoder),
-        })
-    }
-
     pub fn extra_workers(&self, count: usize) -> Result<Vec<Self>> {
-        if self.config.workers == 1
-            || count <= self.config.workers
-            || !matches!(self.encoder, Some(Encoder::Onnx(_)))
-        {
+        if !matches!(self.encoder, Encoder::Onnx(_)) {
             return Ok(Vec::new());
         }
-        let Ok(mut system) = System::new() else {
-            return Ok(Vec::new());
-        };
-        system.refresh_memory();
-        let bytes = self.config.weights.metadata()?.len().max(1);
-        let workers = self
-            .config
-            .workers
-            .min(count.isqrt())
-            .min((system.available_memory() / bytes).isqrt() as usize);
-        Ok((1..workers)
-            .map(|_| Self {
-                config: self.config.clone(),
-                fingerprint: self.fingerprint,
-                encoder: None,
+        let workers = self.config.workers.min(count.isqrt());
+        (1..workers)
+            .map(|_| {
+                let worker = self.config.clone().open()?;
+                ensure!(
+                    worker.fingerprint == self.fingerprint,
+                    "Model changed. Rebuild the index."
+                );
+                Ok(worker)
             })
-            .collect())
+            .collect()
     }
 
     pub fn embed(&mut self, text: &str, query: bool) -> Result<Vec<f32>> {
-        if self.encoder.is_none() {
-            let (fingerprint, model) = self.config.load()?;
-            ensure!(
-                fingerprint == self.fingerprint,
-                "Model changed. Rebuild the index."
-            );
-            self.encoder = Some(model);
-        }
         let config = &self.config;
         let prefix = if query {
             &config.query_prefix
@@ -222,7 +198,7 @@ impl Embedding {
         };
         let prefixed = (!prefix.is_empty()).then(|| format!("{prefix}{text}"));
         let input = prefixed.as_deref().unwrap_or(text);
-        let vector = match self.encoder.as_mut().unwrap() {
+        let vector = match &mut self.encoder {
             Encoder::Static(model) => model.encode_single(input),
             Encoder::Onnx(model) => model
                 .embed([input], Some(1))?

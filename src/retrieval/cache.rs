@@ -39,6 +39,7 @@ impl Cache {
         fs::create_dir_all(root)?;
         let path = root.join("vectors.redb");
         let db = match Database::builder()
+            .set_cache_size(8 << 20)
             .set_check_integrity_on_open(true)
             .create(&path)
         {

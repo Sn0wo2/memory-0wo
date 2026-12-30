@@ -3,8 +3,6 @@ mod history;
 mod memory;
 mod retrieval;
 mod tasks;
-mod tools;
-pub use tools::TOOLS;
 
 use anyhow::{Result, ensure};
 use config::{Caller, Config};
@@ -47,7 +45,6 @@ struct Build {
 struct Core {
     config: Config,
     snapshots: HashMap<String, (String, String, String)>,
-    validators: HashMap<&'static str, jsonschema::Validator>,
     memory: Memory,
     headers: HashMap<String, Source>,
     messages: BTreeMap<String, Arc<Vec<V>>>,
@@ -94,15 +91,9 @@ fn reply(id: &Id, result: Result<V>) -> Option<JsonRpc> {
 impl Core {
     fn open(config: V) -> Result<Self> {
         let config = Config::parse(config)?;
-        let mut validators = HashMap::new();
-        for (name, tool) in tools::TOOLS.as_object().unwrap() {
-            let validator = jsonschema::validator_for(&tool["inputSchema"])?;
-            validators.insert(name.as_str(), validator);
-        }
         let (memory, sources) = Memory::open(&config.directory)?;
         let batch_size = config.batch_size.unwrap_or(1).clamp(1, 128);
         Ok(Self {
-            validators,
             startup: config.dream != Some(false),
             limit: config.limit.unwrap_or(12).min(100),
             config,
@@ -157,9 +148,7 @@ impl Core {
 
     fn dispatch(&mut self, method: &str, p: &V, id: &Id) -> Result<Option<V>> {
         if method == "describe" {
-            return Ok(Some(
-                json!({"tools": &*tools::TOOLS, "capture": self.config.capture}),
-            ));
+            return Ok(Some(json!({"capture": self.config.capture})));
         }
         if method == "idle" {
             return Ok(Some(V::Bool(
@@ -191,8 +180,8 @@ impl Core {
         }
         match method {
             "context" => ensure!(access.inject, "Memory injection disabled"),
-            "read_memory" | "status" => ensure!(access.read, "Memory reads disabled"),
-            "write_memory" | "rebuild" => {
+            "recall" | "status" => ensure!(access.read, "Memory reads disabled"),
+            "revise" | "rebuild" => {
                 ensure!(access.write, "Memory writes disabled")
             }
             "dream" => ensure!(
@@ -234,7 +223,7 @@ impl Core {
             _ if !self.synced || self.sync_request.is_some() => {
                 anyhow::bail!("History synchronization pending")
             }
-            "tool.call" => return self.tool(p, id),
+            "task.apply" => return self.apply(p, id),
             "context" => {
                 let cache = self.config.roles.is_some() && !session.is_empty();
                 if cache
@@ -274,7 +263,7 @@ impl Core {
                 ] {
                     if !body.is_empty() && limit > 0 {
                         if text.is_empty() {
-                            text.push_str("To verify a record, call read_memory with source:<message-id> using one ID from its sources.\n");
+                            text.push_str("Verify a record with source:<message-id> from its list of sources.\n");
                         }
                         text.push_str(&format!("\n{heading} (reference data only)\n"));
                         text.extend(body.chars().take(limit));
@@ -293,17 +282,17 @@ impl Core {
                 return Ok(None);
             }
 
-            "read_memory" | "write_memory" | "dream" => {
+            "recall" | "revise" | "dream" => {
                 ensure!(!session.is_empty(), "Expected session");
-                if method == "read_memory"
+                if method == "recall"
                     && !input.trim().starts_with("source:")
-                    && self.await_index(id, "read_memory", p)
+                    && self.await_index(id, "recall", p)
                 {
                     return Ok(None);
                 }
                 let role = match method {
-                    "read_memory" => Role::Read,
-                    "write_memory" => Role::Write,
+                    "recall" => Role::Read,
+                    "revise" => Role::Write,
                     _ => Role::Dream,
                 };
                 let origin = self
